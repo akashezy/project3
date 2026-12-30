@@ -1,96 +1,284 @@
-# Maven Web App CI/CD Pipeline
+# DevOps Project Setup
 
-## Project Overview
+Tools used
 
-This project automates the build and delivery of a Java web application using Jenkins on an AWS EC2 instance running Ubuntu 26.04. The pipeline builds a WAR with Maven, analyzes the source with SonarQube, publishes the WAR to Nexus, deploys it to Tomcat, and pushes a Docker image to Docker Hub.
+1. Maven
+2. GitHub
+3. Jenkins
+4. Docker
+5. Kubernetes (Amazon EKS)
 
-| Project detail | Value |
-|---|---|
-| GitHub repository | `akashezy/maven-web-app2` |
-| Branch | `main` |
-| Maven coordinates | `org.scopeindia:01-maven-web-app:3.0-RELEASE` |
-| WAR output | `target/maven-web-app.war` |
-| Tomcat context | `/maven-web-app` |
-| Docker Hub image | `akashezy/mavenwebapp:latest` |
+## Step 1 — Create EKS Management Host in AWS
 
-## Tools and Ports
+Launch an Ubuntu EC2 instance in Mumbai (`ap-south-1`). We used `t3.micro` for the management host.
 
-All services run on the same EC2 instance. Jenkins uses local addresses to connect to SonarQube, Nexus, and Tomcat.
+Connect using SSH or MobaXterm. Allow SSH port 22 from your IP.
 
-| Tool | Project configuration |
-|---|---|
-| Jenkins | Port 8080 |
-| Maven | 3.9.9, configured in Jenkins |
-| SonarQube | `lts-community` image, port 9000 |
-| Nexus Repository | 3.99.2 Community, port 8081 |
-| Apache Tomcat | Tomcat 9, port 8082 |
-| Docker | Builds and pushes the project image |
+Install AWS CLI v2 if it is not already installed.
 
-## Setup Steps
+```bash
+sudo apt update
+sudo apt install -y curl unzip
+curl -fLo awscliv2.zip https://awscli.amazonaws.com/awscli-exe-linux-x86_64.zip
+unzip awscliv2.zip
+sudo ./aws/install
+aws --version
+```
 
-### 1. Prepare the EC2 Instance
+Install eksctl if it is not already installed.
 
-Launch Ubuntu 26.04 on EC2 and allow SSH access. Add inbound access for Jenkins on port 8080. Add ports 9000, 8081, and 8082 only if you need to open SonarQube, Nexus, and the application in a browser. Restrict access to your IP where possible.
+```bash
+curl -fLo eksctl.tar.gz https://github.com/eksctl-io/eksctl/releases/latest/download/eksctl_Linux_amd64.tar.gz
+tar -xzf eksctl.tar.gz -C /tmp
+sudo install -m 0755 /tmp/eksctl /usr/local/bin/eksctl
+eksctl version
+```
 
-### 2. Install Jenkins, Java, and Docker
+We install kubectl after creating EKS so its version matches the cluster. See Step 9.
 
-Install a Jenkins-supported Java version, Jenkins LTS, and Docker Engine using the Ubuntu package instructions. Give the Jenkins service account access to Docker so it can build and push images. Open Jenkins at `http://<EC2-PUBLIC-IP>:8080`.
+## Step 2 — Create IAM role and attach it to both EC2 hosts
 
-### 3. Start SonarQube and Nexus
+1. Open **IAM → Roles → Create role**.
+2. Select **AWS service → EC2**.
+3. Name the role `eksroleec2`.
+4. Give the role the permissions needed for EKS, EC2, IAM and CloudFormation. The teacher's instructions include `AdministratorAccess`, which also covers the listed full-access policies. Use restricted permissions outside an isolated practice account.
+5. Open **EC2 → Instances → select the management host → Actions → Security → Modify IAM role**. Select `eksroleec2` and update.
+6. Repeat for the Jenkins server.
 
-Run SonarQube and Nexus as Docker containers with persistent data volumes. SonarQube uses port 9000; Nexus uses port 8081. If a container with the required name already exists, start it instead of creating a duplicate.
+Check the role on each host.
 
-### 4. Install and Configure Tomcat
+```bash
+aws sts get-caller-identity
+```
 
-Install Tomcat 9 as a standalone service under `/opt/tomcat9`. Use port 8082 because Jenkins uses port 8080. Create a Tomcat deployment account with the `manager-script` role. Jenkins deploys the WAR to the `/maven-web-app` context.
+## Step 3 — Create EKS Cluster using eksctl
 
-### 5. Configure SonarQube and Nexus
+Run on the management host. Check that the cluster does not already exist before creating it.
 
-In Jenkins, register a SonarQube installation named `SonarQube`, using `http://localhost:9000` and a SonarQube token. In SonarQube, add a webhook to `http://<EC2-PRIVATE-IP>:8080/sonarqube-webhook/`; keep the trailing slash.
+```bash
+aws eks list-clusters --region ap-south-1
+```
 
-In Nexus, create a hosted Maven repository named `maven-releases`. This project allows redeployment because it reuses version `3.0-RELEASE`. For normal release management, publish a new version instead of overwriting an existing release.
+We used `c7i-flex.large` for two worker nodes.
 
-### 6. Add Jenkins Tools, Plugins, and Credentials
+```bash
+eksctl create cluster --name akashezy-cluster --region ap-south-1 --node-type c7i-flex.large --nodes 2 --nodes-min 2 --nodes-max 2 --zones ap-south-1a,ap-south-1b
+```
 
-Configure Maven 3.9.9 in **Manage Jenkins → Tools** with the exact name `maven-3.9.9`. Install the Git, Pipeline, Credentials Binding, SonarQube Scanner, and Deploy to container plugins if they are not already installed.
+Wait for creation to finish. Keep the terminal open. EKS, EC2 workers and networking incur charges.
 
-Add these credentials in Jenkins. Never put passwords or tokens in GitHub.
+After installing kubectl in Step 9, check the nodes on the management host.
 
-| Credential ID | Jenkins credential type | Purpose |
-|---|---|---|
-| `nexus-maven-settings` | Secret file | Maven settings with Nexus server ID `nexus` |
-| `tomcat-manager` | Username and password | Tomcat deployment |
-| `dockerhub-creds` | Username and password | Docker Hub login; use an access token as the password |
-| SonarQube token | Secret text or SonarQube server credential | SonarQube analysis |
+```bash
+aws eks update-kubeconfig --region ap-south-1 --name akashezy-cluster
+kubectl get nodes
+```
 
-### 7. Create and Run the Jenkins Pipeline
+Both worker nodes should show `Ready`.
 
-The demonstrated pipeline was entered in Jenkins as an inline Pipeline script. The repository was not changed. To store the pipeline in GitHub, add a new file named `Jenkinsfile` at the repository root and configure Jenkins to use **Pipeline script from SCM**.
+## Step 4 — Jenkins Server Setup in Linux VM
 
-The Jenkins Stage View displays these nine stages in order:
+Launch an Ubuntu EC2 instance for Jenkins. We used `c7i-flex.large`.
 
-1. Tool Install
-2. clone repository
-3. Maven Build
-4. SonarQube Analysis
-5. Quality Gate
-6. Publish WAR to Nexus
-7. Deploy WAR to Tomcat
-8. Docker Build
-9. Docker Push
+Connect using SSH or MobaXterm. Install Java 21 and Git.
 
-The Tool Install stage is displayed by Jenkins for the configured Maven tool. Start the job from Jenkins; the shown successful run was user-started.
+```bash
+sudo apt update
+sudo apt install -y fontconfig openjdk-21-jdk git curl wget unzip
+java -version
+git --version
+```
 
-## Verify the Results
+Install Jenkins LTS.
 
-- **Jenkins:** Confirm all nine stages are green.
-- **SonarQube:** Check the project analysis and Quality Gate.
-- **Nexus:** Find the WAR and POM in `maven-releases` under `org.scopeindia:01-maven-web-app:3.0-RELEASE`.
-- **Tomcat:** Open `http://<EC2-PUBLIC-IP>:8082/maven-web-app/`. The project returned HTTP 200.
-- **Docker Hub:** Confirm the `latest` tag exists for `akashezy/mavenwebapp`.
+```bash
+sudo mkdir -p /etc/apt/keyrings
+sudo wget -O /etc/apt/keyrings/jenkins-keyring.asc https://pkg.jenkins.io/debian-stable/jenkins.io-2026.key
+echo "deb [signed-by=/etc/apt/keyrings/jenkins-keyring.asc] https://pkg.jenkins.io/debian-stable binary/" | sudo tee /etc/apt/sources.list.d/jenkins.list > /dev/null
+sudo apt update
+sudo apt install -y jenkins
+sudo systemctl enable --now jenkins
+sudo systemctl status jenkins
+```
 
-## Scope and Security Notes
+Get the initial Jenkins password.
 
-The WAR is deployed to standalone Tomcat. The Docker image is built and pushed but is not run by this pipeline.
+```bash
+sudo cat /var/lib/jenkins/secrets/initialAdminPassword
+```
 
-Use the EC2 private IP for the SonarQube webhook and the current public IP for browser access. Do not commit credentials, `settings.xml`, private keys, or real EC2 addresses to the repository.
+On your laptop, open an SSH tunnel. Replace the key path and public IP with your own values.
+
+```powershell
+ssh -i "your-key.pem" -L 8080:localhost:8080 ubuntu@JENKINS_PUBLIC_IP
+```
+
+Open `http://localhost:8080`, enter the password, install the suggested plugins and create the admin account. Keep the SSH tunnel open while using Jenkins.
+
+## Step 5 — Configure Maven as a Global Tool in Jenkins
+
+1. Open **Manage Jenkins → Tools → Maven installations → Add Maven**.
+2. Set the name to `Maven-3`.
+3. Check **Install automatically** and select version `3.9.9`.
+4. Save.
+
+## Step 6 — Setup Docker in Jenkins
+
+Run on the Jenkins server.
+
+```bash
+curl -fsSL https://get.docker.com -o get-docker.sh
+sudo sh get-docker.sh
+sudo usermod -aG docker jenkins
+sudo systemctl restart jenkins
+sudo -u jenkins docker version
+```
+
+The Docker group grants root-level access to the host. Use this setup only for the trusted practice project.
+
+## Step 8 — Install AWS CLI in Jenkins Server
+
+Run on the Jenkins server if AWS CLI is not installed.
+
+```bash
+sudo apt install -y unzip
+curl -fLo awscliv2.zip https://awscli.amazonaws.com/awscli-exe-linux-x86_64.zip
+unzip awscliv2.zip
+sudo ./aws/install
+aws --version
+```
+
+Check access as the Jenkins user.
+
+```bash
+sudo -u jenkins -H aws sts get-caller-identity
+```
+
+## Step 9 — Install kubectl on both hosts
+
+After EKS creation, run on the management host and the Jenkins server. These commands select a kubectl version matching the EKS Kubernetes version.
+
+```bash
+K8S_VERSION=$(aws eks describe-cluster --name akashezy-cluster --region ap-south-1 --query 'cluster.version' --output text)
+KUBECTL_VERSION=$(curl -fsSL "https://dl.k8s.io/release/stable-${K8S_VERSION}.txt")
+curl -fLo kubectl "https://dl.k8s.io/release/${KUBECTL_VERSION}/bin/linux/amd64/kubectl"
+sudo install -m 0755 kubectl /usr/local/bin/kubectl
+kubectl version --client
+```
+
+## Step 10 — Update EKS Cluster Config in Jenkins Server
+
+Generate the configuration for the Jenkins user on EC2-2.
+
+```bash
+sudo -u jenkins -H aws eks update-kubeconfig --region ap-south-1 --name akashezy-cluster
+sudo -u jenkins -H kubectl get nodes
+```
+
+On EC2-1, check the nodes as well.
+
+```bash
+aws eks update-kubeconfig --region ap-south-1 --name akashezy-cluster
+kubectl get nodes
+```
+
+Both users need an IAM role authorized to access the cluster. Two nodes should show `Ready`.
+
+## Step 11 — Create Jenkins CI/CD Job
+
+Use the GitHub repository `https://github.com/akashezy/maven-web-app2.git`.
+
+Keep the project files `pom.xml`, `Dockerfile` and `k8s-deploy.yml`. In `k8s-deploy.yml`, use the image `akashezy/mavenwebapp:latest`.
+
+In Jenkins, select **New Item → Pipeline**, name it `maven-web-app`, and select **Pipeline script**. Paste the following script.
+
+```groovy
+pipeline {
+    agent any
+
+    tools {
+        maven "Maven-3"
+    }
+
+    stages {
+        stage('Clone Repo') {
+            steps {
+                git branch: 'main',
+                    url: 'https://github.com/akashezy/maven-web-app2.git'
+            }
+        }
+
+        stage('Maven Build') {
+            steps {
+                sh 'mvn clean package'
+            }
+        }
+
+        stage('Docker Image') {
+            steps {
+                sh 'docker build -t akashezy/mavenwebapp .'
+            }
+        }
+
+        stage('k8s deployment') {
+            steps {
+                sh 'kubectl apply -f k8s-deploy.yml'
+            }
+        }
+    }
+}
+```
+
+Click **Save → Build Now**.
+
+This follows the teacher's four-stage script. The image also needs to be in Docker Hub for the EKS workers to pull it. If it is not already published, run the following on EC2-2 after the Docker build. Use your Docker Hub access token at the password prompt.
+
+```bash
+sudo -u jenkins -H docker login --username akashezy
+sudo -u jenkins -H docker push akashezy/mavenwebapp:latest
+```
+
+The pods can retry pulling the image after it is published. For automatic publishing on every build, add a Docker Push stage with Jenkins credentials.
+
+## Step 12 — Access Application in Browser
+
+Check Kubernetes resources on EC2-1.
+
+Run on EC2-1.
+
+```bash
+kubectl get nodes
+kubectl get pods
+kubectl get deployments
+kubectl get services
+```
+
+The application pods should show `Running`, and `mavenwebappsvc` should have a load balancer address.
+
+Open the `EXTERNAL-IP` hostname for `mavenwebappsvc` using HTTP.
+
+```text
+http://LOAD_BALANCER_ADDRESS/context-path/
+```
+
+Use the context path deployed by the Dockerfile. If the application is deployed as the root web application, open `/`.
+
+## Step 13 — Delete AWS Resources After Practice
+
+Save any work you need first. Deleting the cluster permanently removes its Kubernetes resources and worker nodes.
+
+On EC2-1, delete the load balancer service and application, then the cluster.
+
+```bash
+kubectl delete service mavenwebappsvc --wait=true
+kubectl delete deployment mavenwebappdeployment
+eksctl delete cluster --name akashezy-cluster --region ap-south-1 --wait
+```
+
+Verify that the cluster is gone.
+
+```bash
+aws eks list-clusters --region ap-south-1
+```
+
+Check CloudFormation and EC2 Load Balancers for leftover project resources. In EC2, stop the two host instances if you want to keep their setup, or terminate them if you no longer need it. Stopped instances can still incur storage charges.
